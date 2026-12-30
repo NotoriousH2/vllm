@@ -1192,6 +1192,20 @@ def test_qwen4_exp_sm90_selected_shapes(
     torch.testing.assert_close(output.float(), reference.float(), rtol=2e-2, atol=2e-1)
 
 
+@pytest.mark.parametrize("n", [64, 256])
+@pytest.mark.parametrize("m", [5, 6, 7])
+@pytest.mark.parametrize("padding", [0, 64])
+def test_qwen4_exp_sm90_interactive_mma(n: int, m: int, padding: int) -> None:
+    """Use a single accumulator chain for the small BF16 projections."""
+    _require_capability_and_cute((9, 0))
+    torch.manual_seed(42 + m)
+    x = torch.randn(m, 2048 + padding, dtype=torch.bfloat16, device="cuda")[:, :2048]
+    weight = torch.randn(n, 2048, dtype=torch.bfloat16, device="cuda")
+    expected = torch.nn.functional.linear(x, weight)
+    actual = torch.ops.vllm.qwen4_exp_sm90_interactive_gemm(x, weight)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM100_CASES)
 def test_qwen4_exp_sm100_selected_shapes(
     n: int,

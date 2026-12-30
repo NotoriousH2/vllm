@@ -24,6 +24,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 QWEN4_EXP_SM103_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
@@ -1145,9 +1146,69 @@ direct_register_custom_op(
 )
 
 
+# The small SM90 B/A and router projections are sensitive to reduction order.
+# One warp computes a 16 x 8 output tile with a single FP32 accumulator chain.
+@triton.jit
+def _sm90_mma_kernel(
+    x, weight, out, M: tl.constexpr, N: tl.constexpr, stride: tl.constexpr
+):
+    cols = tl.program_id(0) * 16 + tl.arange(0, 16)
+    rows = tl.arange(0, 8)
+    offs = tl.arange(0, 64)
+    acc = tl.full((16, 8), 0.0, tl.float32)
+    for k in tl.range(32, loop_unroll_factor=2):
+        idx = k * 64 + offs
+        a = tl.load(x + tl.where(rows < M, rows, 0)[:, None] * stride + idx[None, :])
+        b = tl.load(weight + cols[:, None] * 2048 + idx[None, :])
+        acc = tl.dot(b, tl.trans(a), acc)
+    tl.store(out + rows[None, :] * N + cols[:, None], acc, mask=rows[None, :] < M)
+
+
+def _sm90_interactive_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if (
+        x.ndim == 2
+        and 5 <= x.shape[0] <= 7
+        and x.shape[1] == 2048
+        and weight.shape in ((64, 2048), (256, 2048))
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.is_cuda
+        and x.device == weight.device
+        and x.stride(1) == 1
+        and x.stride(0) >= 2048
+        and _is_packed_row_major(weight)
+        and not envs.VLLM_BATCH_INVARIANT
+        and current_platform.get_device_capability() == (9, 0)
+    ):
+        m, n = x.shape[0], weight.shape[0]
+        out = x.new_empty((m, n))
+        _sm90_mma_kernel[(n // 16,)](
+            x, weight, out, m, n, x.stride(0), num_warps=1, num_stages=5
+        )
+        return out
+    return _qwen4_exp_low_latency_gemm(x, weight)
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_sm90_interactive_gemm",
+    op_func=_sm90_interactive_gemm,
+    fake_impl=_qwen4_exp_low_latency_gemm_fake,
+)
+
+
+class _SM90InteractiveLinearMethod(Qwen4ExpLowLatencyLinearMethod):
+    def apply(
+        self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if bias is None and not envs.VLLM_BATCH_INVARIANT:
+            return torch.ops.vllm.qwen4_exp_sm90_interactive_gemm(x, layer.weight)
+        return super().apply(layer, x, bias)
+
+
 def enable_qwen4_exp_low_latency_gemm(
     module: nn.Module,
     dtype: torch.dtype,
+    *,
+    interactive: bool = False,
 ) -> None:
     plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
         current_platform.get_device_capability(), {}
@@ -1176,7 +1237,15 @@ def enable_qwen4_exp_low_latency_gemm(
         plan = plans.get((weight.shape[0], weight.shape[1]))
         if plan is None:
             continue
-        if is_linear:
+        if (
+            is_linear
+            and interactive
+            and HAS_TRITON
+            and current_platform.get_device_capability() == (9, 0)
+            and weight.shape in ((64, 2048), (256, 2048))
+        ):
+            child.quant_method = _SM90InteractiveLinearMethod()
+        elif is_linear:
             child.quant_method = Qwen4ExpLowLatencyLinearMethod()
         else:
             child.quant_method = Qwen4ExpLowLatencyEmbeddingMethod()

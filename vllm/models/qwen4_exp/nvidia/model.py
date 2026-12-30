@@ -900,7 +900,15 @@ class Qwen4ExpForCausalLM(
             self.model.make_empty_intermediate_tensors
         )
         self.set_moe_parameters(self.model.layers)
-        enable_qwen4_exp_low_latency_gemm(self, self.model_config.dtype)
+        enable_qwen4_exp_low_latency_gemm(
+            self,
+            self.model_config.dtype,
+            interactive=(
+                vllm_config.speculative_config is None
+                and vllm_config.parallel_config.tensor_parallel_size == 1
+                and vllm_config.performance_mode == "interactivity"
+            ),
+        )
         if self.model_config.dtype == torch.bfloat16:
             # Precompile the fused HC down+SiLU kernels for every CUDA-graph
             # capture size in the fused dispatch range, so no CuTe-DSL JIT
