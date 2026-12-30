@@ -1195,14 +1195,36 @@ def test_qwen4_exp_sm90_selected_shapes(
 @pytest.mark.parametrize("n", [64, 256])
 @pytest.mark.parametrize("m", [5, 6, 7])
 @pytest.mark.parametrize("padding", [0, 64])
-def test_qwen4_exp_sm90_interactive_mma(n: int, m: int, padding: int) -> None:
+def test_qwen4_exp_sm90_interactive_mma(
+    n: int, m: int, padding: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Use a single accumulator chain for the small BF16 projections."""
     _require_capability_and_cute((9, 0))
     torch.manual_seed(42 + m)
     x = torch.randn(m, 2048 + padding, dtype=torch.bfloat16, device="cuda")[:, :2048]
     weight = torch.randn(n, 2048, dtype=torch.bfloat16, device="cuda")
     expected = torch.nn.functional.linear(x, weight)
+    # A fallback to F.linear would pass the numerical check on its own.
+    monkeypatch.setattr(qwen4_exp_gemm, "_qwen4_exp_low_latency_gemm", None)
     actual = torch.ops.vllm.qwen4_exp_sm90_interactive_gemm(x, weight)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "pitch,x_offset,w_offset", [(2051, 0, 0), (2112, 1, 0), (2048, 0, 1)]
+)
+def test_qwen4_exp_sm90_interactive_unaligned(
+    pitch: int, x_offset: int, w_offset: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retain the original GEMM for an unaligned row or base address."""
+    _require_capability_and_cute((9, 0))
+    x = torch.randn(6, pitch, dtype=torch.bfloat16, device="cuda")
+    x = x[:, x_offset : x_offset + 2048]
+    weight = torch.randn(64 * 2048 + w_offset, dtype=x.dtype, device=x.device)
+    weight = weight[w_offset:].view(64, 2048)
+    monkeypatch.setattr(qwen4_exp_gemm, "_sm90_mma_kernel", None)
+    actual = torch.ops.vllm.qwen4_exp_sm90_interactive_gemm(x, weight)
+    expected = torch.nn.functional.linear(x, weight)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 

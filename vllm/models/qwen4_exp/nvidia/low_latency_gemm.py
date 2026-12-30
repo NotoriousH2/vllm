@@ -1175,6 +1175,10 @@ def _sm90_interactive_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
         and x.device == weight.device
         and x.stride(1) == 1
         and x.stride(0) >= 2048
+        # Unaligned views can change the reduction used by F.linear.
+        and x.stride(0) % 8 == 0
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
         and _is_packed_row_major(weight)
         and not envs.VLLM_BATCH_INVARIANT
         and current_platform.get_device_capability() == (9, 0)
